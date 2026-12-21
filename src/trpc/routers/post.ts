@@ -2,6 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import type { PostKind, Prisma } from "@/generated/prisma/client";
 import { getBlur, getBlurMap } from "@/lib/blur";
+import { bustPublicCache, cached } from "@/lib/cache";
 import { KIND_BY_TAG } from "@/lib/constants";
 import { prisma } from "@/lib/db";
 import { sanitizeRichText } from "@/lib/sanitize";
@@ -94,6 +95,78 @@ function kindOf(tags: { label: string }[]): PostKind {
   return KIND_BY_TAG[tags[0]?.label ?? ""] ?? "GENERAL";
 }
 
+type ListInput = { kind?: PostKind; q?: string; take: number };
+type PageInput = {
+  kind?: PostKind;
+  q?: string;
+  page: number;
+  pageSize: number;
+};
+
+async function listPosts(input: ListInput) {
+  const rows = await prisma.post.findMany({
+    where: {
+      ...(input.kind ? { kind: input.kind } : {}),
+      ...(input.q ? { title: { contains: input.q, mode: "insensitive" } } : {}),
+    },
+    orderBy: { createdAt: "desc" },
+    take: input.take,
+    select: postCardSelect,
+  });
+  return toPostCards(rows);
+}
+const listPostsCached = cached("post.list", listPosts);
+
+async function listPostPage(input: PageInput) {
+  const where: Prisma.PostWhereInput = {
+    ...(input.kind ? { kind: input.kind } : {}),
+    ...(input.q ? { title: { contains: input.q, mode: "insensitive" } } : {}),
+  };
+  const total = await prisma.post.count({ where });
+  const pageCount = Math.max(1, Math.ceil(total / input.pageSize));
+  const page = Math.min(input.page, pageCount);
+  const rows = await prisma.post.findMany({
+    where,
+    orderBy: { createdAt: "desc" },
+    skip: (page - 1) * input.pageSize,
+    take: input.pageSize,
+    select: postCardSelect,
+  });
+  return { items: await toPostCards(rows), total, page, pageCount };
+}
+const listPostPageCached = cached("post.listPage", listPostPage);
+
+async function topReviews() {
+  const rows = await prisma.post.findMany({
+    where: { kind: "REVIEW" },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+    select: {
+      id: true,
+      title: true,
+      content: true,
+      createdAt: true,
+      author: { select: { username: true } },
+    },
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    username: r.author.username,
+    createdAt: r.createdAt,
+    excerpt: stripHtml(r.content).slice(0, 200),
+  }));
+}
+const topReviewsCached = cached("post.topReviews", topReviews);
+
+const siteStatsCached = cached("post.siteStats", async () => {
+  const [posts, members] = await Promise.all([
+    prisma.post.count(),
+    prisma.user.count(),
+  ]);
+  return { posts, members };
+});
+
 export const postRouter = createTRPCRouter({
   list: baseProcedure
     .input(
@@ -105,20 +178,10 @@ export const postRouter = createTRPCRouter({
         })
         .default({ take: 60 }),
     )
-    .query(async ({ input }) => {
-      const rows = await prisma.post.findMany({
-        where: {
-          ...(input.kind ? { kind: input.kind } : {}),
-          ...(input.q
-            ? { title: { contains: input.q, mode: "insensitive" } }
-            : {}),
-        },
-        orderBy: { createdAt: "desc" },
-        take: input.take,
-        select: postCardSelect,
-      });
-      return toPostCards(rows);
-    }),
+    // search terms are unbounded keys, so only the q-less lists are cached
+    .query(({ input }) =>
+      input.q ? listPosts(input) : listPostsCached(input),
+    ),
 
   listPage: baseProcedure
     .input(
@@ -129,25 +192,9 @@ export const postRouter = createTRPCRouter({
         pageSize: z.number().int().min(1).max(60).default(12),
       }),
     )
-    .query(async ({ input }) => {
-      const where: Prisma.PostWhereInput = {
-        ...(input.kind ? { kind: input.kind } : {}),
-        ...(input.q
-          ? { title: { contains: input.q, mode: "insensitive" } }
-          : {}),
-      };
-      const total = await prisma.post.count({ where });
-      const pageCount = Math.max(1, Math.ceil(total / input.pageSize));
-      const page = Math.min(input.page, pageCount);
-      const rows = await prisma.post.findMany({
-        where,
-        orderBy: { createdAt: "desc" },
-        skip: (page - 1) * input.pageSize,
-        take: input.pageSize,
-        select: postCardSelect,
-      });
-      return { items: await toPostCards(rows), total, page, pageCount };
-    }),
+    .query(({ input }) =>
+      input.q ? listPostPage(input) : listPostPageCached(input),
+    ),
 
   byAuthor: baseProcedure
     .input(z.object({ username: z.string() }))
@@ -212,6 +259,7 @@ export const postRouter = createTRPCRouter({
         authorId: ctx.user.id,
       },
     });
+    bustPublicCache();
     return { id: post.id, username: ctx.user.username };
   }),
 
@@ -232,6 +280,7 @@ export const postRouter = createTRPCRouter({
           kind: kindOf(data.tags),
         },
       });
+      bustPublicCache();
       return { ok: true };
     }),
 
@@ -246,6 +295,7 @@ export const postRouter = createTRPCRouter({
         throw new TRPCError({ code: "FORBIDDEN" });
       }
       await prisma.post.delete({ where: { id: input.id } });
+      bustPublicCache();
       return { ok: true };
     }),
 
@@ -275,35 +325,9 @@ export const postRouter = createTRPCRouter({
       return { ok: true };
     }),
 
-  topReviews: baseProcedure.query(async () => {
-    const rows = await prisma.post.findMany({
-      where: { kind: "REVIEW" },
-      orderBy: { createdAt: "desc" },
-      take: 5,
-      select: {
-        id: true,
-        title: true,
-        content: true,
-        createdAt: true,
-        author: { select: { username: true } },
-      },
-    });
-    return rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      username: r.author.username,
-      createdAt: r.createdAt,
-      excerpt: stripHtml(r.content).slice(0, 200),
-    }));
-  }),
+  topReviews: baseProcedure.query(() => topReviewsCached()),
 
-  siteStats: baseProcedure.query(async () => {
-    const [posts, members] = await Promise.all([
-      prisma.post.count(),
-      prisma.user.count(),
-    ]);
-    return { posts, members };
-  }),
+  siteStats: baseProcedure.query(() => siteStatsCached()),
 
   adminStats: adminProcedure.query(async () => {
     const [posts, comments, likes, stars, users] = await Promise.all([
