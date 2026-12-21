@@ -5,6 +5,7 @@ import { getBlur, getBlurMap } from "@/lib/blur";
 import { bustPublicCache, cached } from "@/lib/cache";
 import { KIND_BY_TAG } from "@/lib/constants";
 import { prisma } from "@/lib/db";
+import { imageUrlSchema } from "@/lib/images";
 import { sanitizeRichText } from "@/lib/sanitize";
 import { stripHtml } from "@/lib/utils";
 import {
@@ -15,9 +16,9 @@ import {
 } from "../init";
 
 const tagSchema = z.object({
-  label: z.string(),
-  colorFrom: z.string(),
-  colorTo: z.string(),
+  label: z.string().max(50),
+  colorFrom: z.string().max(30),
+  colorTo: z.string().max(30),
 });
 
 const postInput = z.object({
@@ -25,11 +26,11 @@ const postInput = z.object({
     .string()
     .min(10, "หัวข้อโพสต์ต้องมีอย่างน้อย 10 ตัวอักษร")
     .max(120, "หัวข้อโพสต์ต้องไม่เกิน 120 ตัวอักษร"),
-  tags: z.array(tagSchema).min(1, "กรุณาเลือกประเภทของโพสต์"),
-  genres: z.array(z.string()).default([]),
-  image: z.string().min(1, "กรุณาใส่รูปภาพประจำโพสต์!"),
-  content: z.string().min(1),
-  credit: z.string().default(""),
+  tags: z.array(tagSchema).min(1, "กรุณาเลือกประเภทของโพสต์").max(5),
+  genres: z.array(z.string().max(50)).max(20).default([]),
+  image: imageUrlSchema,
+  content: z.string().min(1).max(200_000),
+  credit: z.string().max(200).default(""),
 });
 
 export const postCardSelect = {
@@ -42,7 +43,6 @@ export const postCardSelect = {
   createdAt: true,
   author: { select: { username: true, avatar: true } },
   _count: { select: { likes: true, comments: true } },
-  stars: { select: { value: true } },
 } satisfies Prisma.PostSelect;
 
 type CardRow = Prisma.PostGetPayload<{ select: typeof postCardSelect }>;
@@ -63,8 +63,11 @@ export type PostCard = {
   stars: number;
 };
 
-export function toPostCard(p: CardRow, blur?: string): PostCard {
-  const starCount = p.stars.length;
+export function toPostCard(
+  p: CardRow,
+  blur?: string,
+  stars?: number,
+): PostCard {
   return {
     id: p.id,
     title: p.title,
@@ -77,18 +80,22 @@ export function toPostCard(p: CardRow, blur?: string): PostCard {
     author: p.author,
     likes: p._count.likes,
     comments: p._count.comments,
-    stars: starCount
-      ? Math.round(
-          (p.stars.reduce((a, s) => a + s.value, 0) / starCount) * 10,
-        ) / 10
-      : 0,
+    stars: stars ? Math.round(stars * 10) / 10 : 0,
   };
 }
 
 /** Maps rows to cards, attaching each image's stored blur placeholder in one query. */
 export async function toPostCards(rows: CardRow[]): Promise<PostCard[]> {
-  const blurs = await getBlurMap(rows.map((r) => r.image));
-  return rows.map((r) => toPostCard(r, blurs.get(r.image)));
+  const [blurs, avgs] = await Promise.all([
+    getBlurMap(rows.map((r) => r.image)),
+    prisma.star.groupBy({
+      by: ["postId"],
+      where: { postId: { in: rows.map((r) => r.id) } },
+      _avg: { value: true },
+    }),
+  ]);
+  const avgById = new Map(avgs.map((a) => [a.postId, a._avg.value ?? 0]));
+  return rows.map((r) => toPostCard(r, blurs.get(r.image), avgById.get(r.id)));
 }
 
 function kindOf(tags: { label: string }[]): PostKind {
@@ -197,11 +204,17 @@ export const postRouter = createTRPCRouter({
     ),
 
   byAuthor: baseProcedure
-    .input(z.object({ username: z.string() }))
+    .input(
+      z.object({
+        username: z.string(),
+        take: z.number().int().min(1).max(100).default(60),
+      }),
+    )
     .query(async ({ input }) => {
       const rows = await prisma.post.findMany({
         where: { author: { username: input.username } },
         orderBy: { createdAt: "desc" },
+        take: input.take,
         select: postCardSelect,
       });
       return toPostCards(rows);
@@ -302,26 +315,34 @@ export const postRouter = createTRPCRouter({
   toggleLike: authProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      const where = {
-        userId_postId: { userId: ctx.user.id, postId: input.id },
-      };
-      const existing = await prisma.like.findUnique({ where });
-      if (existing) await prisma.like.delete({ where });
-      else
-        await prisma.like.create({
-          data: { userId: ctx.user.id, postId: input.id },
-        });
-      return { liked: !existing };
+      const data = { userId: ctx.user.id, postId: input.id };
+      const { count } = await prisma.like.deleteMany({ where: data });
+      if (count) return { liked: false };
+      try {
+        await prisma.like.create({ data });
+      } catch (e) {
+        // P2002: a parallel click already liked it. P2003: no such post.
+        const code = (e as { code?: string }).code;
+        if (code === "P2003") throw new TRPCError({ code: "NOT_FOUND" });
+        if (code !== "P2002") throw e;
+      }
+      return { liked: true };
     }),
 
   rate: authProcedure
     .input(z.object({ id: z.string(), value: z.number().int().min(1).max(5) }))
     .mutation(async ({ ctx, input }) => {
-      await prisma.star.upsert({
-        where: { userId_postId: { userId: ctx.user.id, postId: input.id } },
-        create: { userId: ctx.user.id, postId: input.id, value: input.value },
-        update: { value: input.value },
-      });
+      await prisma.star
+        .upsert({
+          where: { userId_postId: { userId: ctx.user.id, postId: input.id } },
+          create: { userId: ctx.user.id, postId: input.id, value: input.value },
+          update: { value: input.value },
+        })
+        .catch((e) => {
+          if ((e as { code?: string }).code === "P2003")
+            throw new TRPCError({ code: "NOT_FOUND" });
+          throw e;
+        });
       return { ok: true };
     }),
 

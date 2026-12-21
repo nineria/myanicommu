@@ -21,6 +21,8 @@ export const commentRouter = createTRPCRouter({
       const rows = await prisma.comment.findMany({
         where: { postId: input.postId },
         orderBy: { createdAt: "asc" },
+        // shortcut: first 300 comments only, add cursor paging when a thread passes that
+        take: 300,
         include: {
           author: { select: authorSelect },
           _count: { select: { likes: true } },
@@ -38,7 +40,7 @@ export const commentRouter = createTRPCRouter({
     }),
 
   create: authProcedure
-    .input(z.object({ postId: z.string(), content: z.string() }))
+    .input(z.object({ postId: z.string(), content: z.string().max(20_000) }))
     .mutation(async ({ ctx, input }) => {
       if (!stripHtml(input.content).trim()) {
         throw new TRPCError({
@@ -46,18 +48,24 @@ export const commentRouter = createTRPCRouter({
           message: "ข้อความของคุณว่างเปล่า?",
         });
       }
-      await prisma.comment.create({
-        data: {
-          postId: input.postId,
-          authorId: ctx.user.id,
-          content: sanitizeRichText(input.content),
-        },
-      });
+      await prisma.comment
+        .create({
+          data: {
+            postId: input.postId,
+            authorId: ctx.user.id,
+            content: sanitizeRichText(input.content),
+          },
+        })
+        .catch((e) => {
+          if ((e as { code?: string }).code === "P2003")
+            throw new TRPCError({ code: "NOT_FOUND" });
+          throw e;
+        });
       return { ok: true };
     }),
 
   update: authProcedure
-    .input(z.object({ id: z.string(), content: z.string() }))
+    .input(z.object({ id: z.string(), content: z.string().min(1).max(20_000) }))
     .mutation(async ({ ctx, input }) => {
       const c = await prisma.comment.findUnique({ where: { id: input.id } });
       if (!c) throw new TRPCError({ code: "NOT_FOUND" });
@@ -86,15 +94,16 @@ export const commentRouter = createTRPCRouter({
   toggleLike: authProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      const where = {
-        userId_commentId: { userId: ctx.user.id, commentId: input.id },
-      };
-      const existing = await prisma.like.findUnique({ where });
-      if (existing) await prisma.like.delete({ where });
-      else
-        await prisma.like.create({
-          data: { userId: ctx.user.id, commentId: input.id },
-        });
-      return { liked: !existing };
+      const data = { userId: ctx.user.id, commentId: input.id };
+      const { count } = await prisma.like.deleteMany({ where: data });
+      if (count) return { liked: false };
+      try {
+        await prisma.like.create({ data });
+      } catch (e) {
+        const code = (e as { code?: string }).code;
+        if (code === "P2003") throw new TRPCError({ code: "NOT_FOUND" });
+        if (code !== "P2002") throw e;
+      }
+      return { liked: true };
     }),
 });
