@@ -70,6 +70,7 @@ export function PostCard({
         >
           <Image
             src={post.image}
+            unoptimized={!post.image.startsWith("/")}
             alt={post.title}
             fill
             sizes="350px"
@@ -107,6 +108,7 @@ export function PostCard({
       >
         <Image
           src={post.image}
+          unoptimized={!post.image.startsWith("/")}
           alt={post.title}
           fill
           priority={priority}

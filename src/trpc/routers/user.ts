@@ -1,8 +1,10 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { getBlur } from "@/lib/blur";
+import { bustPublicCache } from "@/lib/cache";
 import { RESERVED_USERNAMES, USERNAME_REGEX } from "@/lib/constants";
 import { prisma } from "@/lib/db";
+import { imageUrlSchema } from "@/lib/images";
 import {
   adminProcedure,
   authProcedure,
@@ -76,8 +78,8 @@ export const userRouter = createTRPCRouter({
       z.object({
         username: z.string().regex(USERNAME_REGEX),
         bio: z.string().max(500).default(""),
-        avatar: z.string().nullable().optional(),
-        banner: z.string().nullable().optional(),
+        avatar: imageUrlSchema.nullable().optional(),
+        banner: imageUrlSchema.nullable().optional(),
         website: z.string().url().or(z.literal("")).nullable().optional(),
         facebook: z.string().url().or(z.literal("")).nullable().optional(),
         twitter: z.string().url().or(z.literal("")).nullable().optional(),
@@ -98,7 +100,7 @@ export const userRouter = createTRPCRouter({
       if (taken)
         throw new TRPCError({ code: "CONFLICT", message: "ชื่อผู้ใช้นี้ถูกใช้แล้ว" });
       const clean = (v?: string | null) => (v ? v : null);
-      return prisma.user.update({
+      const row = await prisma.user.update({
         where: { id: ctx.user.id },
         data: {
           username: input.username,
@@ -112,6 +114,8 @@ export const userRouter = createTRPCRouter({
         },
         select: { username: true },
       });
+      bustPublicCache();
+      return row;
     }),
 
   /**
@@ -120,6 +124,7 @@ export const userRouter = createTRPCRouter({
    */
   deleteAccount: authProcedure.mutation(async ({ ctx }) => {
     await prisma.user.delete({ where: { id: ctx.user.id } });
+    bustPublicCache();
     return { ok: true };
   }),
 
@@ -127,6 +132,8 @@ export const userRouter = createTRPCRouter({
   list: adminProcedure.query(async () => {
     const users = await prisma.user.findMany({
       orderBy: { createdAt: "desc" },
+      // shortcut: newest 500 members; add search/paging when the member list outgrows it
+      take: 500,
       select: {
         id: true,
         username: true,
@@ -172,7 +179,7 @@ export const userRouter = createTRPCRouter({
       }
       const target = await prisma.user.findUnique({
         where: { id: input.userId },
-        select: { role: true },
+        select: { role: true, clerkId: true },
       });
       if (!target) throw new TRPCError({ code: "NOT_FOUND" });
       if (target.role === "ADMIN") {
@@ -181,7 +188,16 @@ export const userRouter = createTRPCRouter({
           message: "ต้องถอดสิทธิ์ผู้ดูแลก่อนลบผู้ใช้",
         });
       }
-      await prisma.user.delete({ where: { id: input.userId } });
+      // clerkId is kept so signing in again cannot recreate the account
+      await prisma.$transaction([
+        prisma.bannedClerk.upsert({
+          where: { clerkId: target.clerkId },
+          create: { clerkId: target.clerkId },
+          update: {},
+        }),
+        prisma.user.delete({ where: { id: input.userId } }),
+      ]);
+      bustPublicCache();
       return { ok: true };
     }),
 

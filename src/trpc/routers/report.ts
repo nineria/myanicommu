@@ -6,15 +6,15 @@ export const reportRouter = createTRPCRouter({
   create: authProcedure
     .input(
       z.object({
-        title: z.string(),
-        from: z.string(),
+        title: z.string().max(200),
+        from: z.string().max(200),
         detail: z.object({
           inappropriateUsername: z.boolean().default(false),
           inappropriateVerbUse: z.boolean().default(false),
           advertisement: z.boolean().default(false),
           hateSpeech: z.boolean().default(false),
           contentGotUpdated: z.boolean().default(false),
-          other: z.string().default(""),
+          other: z.string().max(1000).default(""),
         }),
       }),
     )
@@ -25,6 +25,7 @@ export const reportRouter = createTRPCRouter({
   list: adminProcedure.query(() =>
     prisma.report.findMany({
       orderBy: { createdAt: "desc" },
+      take: 200,
       include: { reporter: { select: { username: true } } },
     }),
   ),

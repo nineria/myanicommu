@@ -49,6 +49,9 @@ export const getCurrentUser = cache(async () => {
   const existing = await prisma.user.findUnique({ where: { clerkId: userId } });
   if (existing) return existing;
 
+  if (await prisma.bannedClerk.findUnique({ where: { clerkId: userId } }))
+    return null;
+
   const cu = await currentUser();
   if (!cu) return null;
 
@@ -75,18 +78,24 @@ export const getCurrentUser = cache(async () => {
     cu.username ?? email.split("@")[0] ?? "user",
   );
 
-  return prisma.user.create({
-    data: {
-      clerkId: userId,
-      username,
-      email,
-      firstName: cu.firstName ?? "",
-      lastName: cu.lastName ?? "",
-      avatar: cu.imageUrl,
-      role: adminEmails.includes(email.toLowerCase()) ? "ADMIN" : "MEMBER",
-      ranks: {
-        create: DEFAULT_RANK,
+  try {
+    return await prisma.user.create({
+      data: {
+        clerkId: userId,
+        username,
+        email,
+        firstName: cu.firstName ?? "",
+        lastName: cu.lastName ?? "",
+        avatar: cu.imageUrl,
+        role: adminEmails.includes(email.toLowerCase()) ? "ADMIN" : "MEMBER",
+        ranks: {
+          create: DEFAULT_RANK,
+        },
       },
-    },
-  });
+    });
+  } catch (e) {
+    // Parallel first requests (sign-in fires several at once) race to create the row; the loser re-reads it.
+    if ((e as { code?: string }).code !== "P2002") throw e;
+    return prisma.user.findUnique({ where: { clerkId: userId } });
+  }
 });

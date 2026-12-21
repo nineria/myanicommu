@@ -41,6 +41,7 @@ export function ProfileHeader({
         {user.banner && (
           <Image
             src={user.banner}
+            unoptimized={!user.banner.startsWith("/")}
             alt={`ภาพปกของ ${user.username}`}
             fill
             priority

@@ -55,7 +55,7 @@ export default async function PostPage({ params }: Props) {
   const path = `/posts/${username}/${id}`;
   const api = await getApi();
   const [byAuthor, sameKind] = await Promise.all([
-    api.post.byAuthor({ username }),
+    api.post.byAuthor({ username, take: 4 }),
     api.post.list({ kind: post.kind, take: 8 }),
   ]);
   const moreFromAuthor = byAuthor.filter((p) => p.id !== post.id).slice(0, 3);
@@ -159,6 +159,7 @@ export default async function PostPage({ params }: Props) {
             <div className="min-w-0 flex-1 p-5 md:p-6">
               <Image
                 src={post.image}
+                unoptimized={!post.image.startsWith("/")}
                 alt={post.title}
                 width={800}
                 height={448}

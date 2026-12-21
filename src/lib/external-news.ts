@@ -1,5 +1,7 @@
 import "server-only";
 
+import { tag } from "./rss";
+
 export type ExternalNewsItem = {
   title: string;
   link: string;
@@ -10,25 +12,6 @@ export type ExternalNewsItem = {
 };
 
 const ANN_FEED = "https://www.animenewsnetwork.com/all/rss.xml";
-
-const decode = (s: string) =>
-  s
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) =>
-      String.fromCodePoint(Number.parseInt(h, 16)),
-    )
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, "&")
-    .trim();
-
-const tag = (xml: string, name: string) =>
-  decode(
-    xml.match(new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`))?.[1] ?? "",
-  );
 
 /**
  * Latest headlines from Anime News Network's public RSS feed. Only the headline, a one-line

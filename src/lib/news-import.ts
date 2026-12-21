@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@/generated/prisma/client";
 import { makeBlurDataURL } from "@/lib/blur-encode";
 import { MAX_IMAGE_BYTES, sniffImageType } from "@/lib/images";
+import { decode, tag } from "@/lib/rss";
 
 /**
  * Seeds the category pages (news / reviews / general) from Anime News Network's public RSS feeds.
@@ -49,27 +50,8 @@ const SOURCE = "Anime News Network";
 const FALLBACK_IMAGE = "/background.png";
 const UA = "MyAniCommuBot/1.0 (+news importer)";
 
-const decode = (s: string) =>
-  s
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) =>
-      String.fromCodePoint(Number.parseInt(h, 16)),
-    )
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, "&")
-    .trim();
-
 const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-const tag = (xml: string, name: string) =>
-  decode(
-    xml.match(new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`))?.[1] ?? "",
-  );
 
 type Item = {
   id: string;
@@ -169,12 +151,15 @@ function contentFor(item: Item) {
   );
 }
 
+/** Stops starting new batches after `budgetMs` so a slow run ends before the function time limit. */
 async function inBatches<T>(
   items: T[],
   size: number,
+  budgetMs: number,
   fn: (item: T) => Promise<void>,
 ) {
-  for (let i = 0; i < items.length; i += size)
+  const stop = Date.now() + budgetMs;
+  for (let i = 0; i < items.length && Date.now() < stop; i += size)
     await Promise.all(items.slice(i, i + size).map(fn));
 }
 
@@ -228,24 +213,33 @@ export async function importAnnPosts(
   });
 
   let created = 0;
-  await inBatches(fresh, 6, async (item) => {
+  await inBatches(fresh, 6, 40_000, async (item) => {
     try {
       const image =
         (await mirrorThumbnail(db, bot.id, item.link)) ?? FALLBACK_IMAGE;
-      await db.post.create({
-        data: {
-          id: item.id,
-          authorId: bot.id,
-          title: item.title.slice(0, 120),
-          kind: item.feed.kind,
-          tags: [item.feed.tag],
-          genres: item.category ? [item.category] : [],
-          image,
-          content: contentFor(item),
-          credit: SOURCE,
-          createdAt: item.publishedAt,
-        },
-      });
+      await db.post
+        .create({
+          data: {
+            id: item.id,
+            authorId: bot.id,
+            title: item.title.slice(0, 120),
+            kind: item.feed.kind,
+            tags: [item.feed.tag],
+            genres: item.category ? [item.category] : [],
+            image,
+            content: contentFor(item),
+            credit: SOURCE,
+            createdAt: item.publishedAt,
+          },
+        })
+        .catch(async (e) => {
+          // don't leave the mirrored thumbnail behind when the post was not saved
+          if (image !== FALLBACK_IMAGE)
+            await db.image.deleteMany({
+              where: { id: image.split("/").pop() },
+            });
+          throw e;
+        });
       created++;
     } catch (e) {
       errors.push(`${item.id}: ${e instanceof Error ? e.message : e}`);

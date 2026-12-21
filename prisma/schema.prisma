@@ -56,6 +56,12 @@ model User {
   images        Image[]
 }
 
+/// Clerk ids an admin removed; they cannot get a fresh account by signing in again.
+model BannedClerk {
+  clerkId   String   @id
+  createdAt DateTime @default(now())
+}
+
 model UserRank {
   id        String @id @default(cuid())
   userId    String
@@ -89,6 +95,8 @@ model Post {
   @@index([createdAt])
   @@index([kind, createdAt])
   @@index([authorId])
+  // speeds up the case-insensitive title search (needs the pg_trgm extension, created in the migration)
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin)
 }
 
 model Comment {

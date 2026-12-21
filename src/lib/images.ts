@@ -1,10 +1,27 @@
+import { z } from "zod";
+
 export const IMAGE_TYPES = [
   "image/png",
   "image/jpeg",
   "image/webp",
   "image/gif",
 ] as const;
-export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+// Vercel rejects request bodies over 4.5 MB before our route runs, so a higher limit is unreachable.
+export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+/** Per-user upload caps; images live in Postgres, so one user must not be able to fill it. */
+export const MAX_USER_IMAGES = 200;
+export const MAX_USER_IMAGE_BYTES = 100 * 1024 * 1024;
+
+/** Accepts site-relative paths (our own uploads) and https urls; rejects everything else. */
+export const imageUrlSchema = z
+  .string()
+  .max(2048)
+  .refine(
+    (u) =>
+      (u.startsWith("/") && !u.startsWith("//")) ||
+      /^https:\/\/[^\s]+$/.test(u),
+    "รูปภาพไม่ถูกต้อง",
+  );
 
 /** Detects the real type from magic bytes so a spoofed Content-Type can't smuggle HTML/SVG in. */
 export function sniffImageType(
